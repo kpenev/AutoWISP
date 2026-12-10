@@ -1,16 +1,13 @@
 """The views showing the status of the processing."""
 
-import subprocess
-import threading
 from sys import executable
-import os
-import sys
 import logging
 
 from django.shortcuts import redirect
-import platformdirs
 
 from autowisp import run_pipeline
+from autowisp.browser_interface.core.background import launch_detached
+from autowisp.browser_interface.core.project_lock import get_lock_refusal
 from autowisp.database.interface import get_project_home
 
 # This module should collect all views
@@ -37,6 +34,14 @@ from .error_views import (
     toggle_error_resolved,
     delete_error_view,
     download_crash_report,
+    resolve_selected_errors,
+    delete_selected_errors,
+)
+from .experiment_views import (
+    confirm_experiment_operation,
+    delete_merge_backups,
+    run_experiment_operation,
+    unlock_project,
 )
 
 # pylint: enable=unused-import
@@ -44,6 +49,12 @@ from .error_views import (
 
 def start_processing(request):
     """Run the pipeline to complete any pending processing tasks."""
+
+    # Only reached from a page shown before the project was locked: the
+    # progress page, which says why, no longer offers to start.
+    if get_lock_refusal() is not None:
+        return redirect("processing:progress")
+
     cmd = [
         executable,
         run_pipeline.__file__,
@@ -89,28 +100,6 @@ def start_processing(request):
 
     logging.info("start_processing: cmd=%s", cmd)
 
-    sys.stdout.flush()
-    sys.stderr.flush()
-    with open(
-        os.path.join(
-            platformdirs.user_data_dir("autowisp"), "run_pipeline.out"
-        ),
-        "w",
-        encoding="utf-8",
-        buffering=1,
-    ) as outf:
-        proc = subprocess.Popen(
-            cmd,
-            start_new_session=(os.name == "posix"),
-            stdout=outf,
-            stderr=outf,
-        )
-    if os.name == "posix":
-        # Reap the child when it exits so it does not become a zombie.
-        # On Linux the double-fork in run_pipeline.py orphans the
-        # grandchild to init (which reaps it), but the intermediate
-        # child still needs to be waited on here.  On macOS there is
-        # no double-fork so this thread is the only reaper.
-        threading.Thread(target=proc.wait, daemon=True).start()
+    launch_detached(cmd, "run_pipeline.out", request.session)
     print("Started")
     return redirect("processing:progress", await_start=0)

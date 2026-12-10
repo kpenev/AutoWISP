@@ -11,6 +11,22 @@ urlpatterns = [
     path("<int:await_start>", views.progress, name="progress"),
     path("start_processing", views.start_processing, name="start_processing"),
     path(
+        "experiment_operation",
+        views.run_experiment_operation,
+        name="experiment_operation",
+    ),
+    path(
+        "confirm_experiment_operation",
+        views.confirm_experiment_operation,
+        name="confirm_experiment_operation",
+    ),
+    path(
+        "delete_merge_backups",
+        views.delete_merge_backups,
+        name="delete_merge_backups",
+    ),
+    path("unlock_project", views.unlock_project, name="unlock_project"),
+    path(
         "select_raw_images/<path:dirname>/",
         views.SelectRawImages.as_view(),
         name="select_raw_images",
@@ -95,6 +111,16 @@ urlpatterns = [
         name="save_starfind_config",
     ),
     path("errors/", views.error_list, name="error_list"),
+    path(
+        "errors/resolve_selected",
+        views.resolve_selected_errors,
+        name="resolve_selected_errors",
+    ),
+    path(
+        "errors/delete_selected",
+        views.delete_selected_errors,
+        name="delete_selected_errors",
+    ),
     path(
         "errors/<int:error_id>/",
         views.error_detail_view,

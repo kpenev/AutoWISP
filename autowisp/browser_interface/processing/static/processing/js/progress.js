@@ -68,17 +68,21 @@
     var seconds = parseInt(cfg.dataset.refreshSeconds || '0', 10);
     var url = cfg.dataset.refreshUrl || '';
     if (seconds > 0 && url) {
-      setTimeout(function () { window.location.href = url; }, seconds * 1000);
+      //not while the experiments menu is open: reloading would close it
+      setTimeout(function () {
+        whenPopoverMenusClosed(function () { window.location.href = url; });
+      }, seconds * 1000);
     }
   }
   document.addEventListener('DOMContentLoaded', setupRefresh);
   window.addEventListener('load', setupRefresh);
 })();
 
-//two-click confirm before starting over pending errors
+//two-click confirm: before starting over pending errors, and before going on
+//to unlock a project locked by its experiments
 (function () {
   document.addEventListener('click', function (e) {
-    var btn = e.target && e.target.closest('[data-confirm-start]');
+    var btn = e.target && e.target.closest('[data-confirm-click]');
     if (!btn) return;
     if (btn.dataset.armed === '1') return; //second click: let it submit
     e.preventDefault();

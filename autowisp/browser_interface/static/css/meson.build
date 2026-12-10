@@ -1,7 +1,9 @@
 src = [
   'fits_app.css',
+  'frame.css',
   'lcars.css',
   'navbar.css',
+  'popover_menu.css',
   'reset.css',
   'style.css',
   'tutorial.css',

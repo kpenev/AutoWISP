@@ -11,17 +11,25 @@ import numpy
 from django.contrib import messages
 from django.shortcuts import render, redirect, HttpResponse
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
+from autowisp.browser_interface.processing.experiments_menu import (
+    plan_experiments_menu,
+)
 from autowisp.catalog import read_catalog_file
 from autowisp.database.defaults import master_info
 from autowisp.database.interface import (
+    create_project_engine,
+    get_project_url,
+    has_project_database,
     set_project_home,
     start_db_session,
     get_db_engine,
     DB_URL_FNAME,
 )
+from autowisp.database.migrate import check_project_schema, describe_migration
 from autowisp.error_persistence import delete_all_error_sidecars
-from autowisp.exceptions import DatabaseError, ViewError
+from autowisp.exceptions import DatabaseError, ExperimentError, ViewError
 from autowisp.database.data_model.base import DataModelBase
 from autowisp.database.data_model import (  # pylint: disable=no-name-in-module
     Configuration,
@@ -36,19 +44,58 @@ from autowisp.database.data_model.provenance.camera_channel import (
 )
 from autowisp.fits_utilities import get_primary_header
 from autowisp.light_curves.collect_light_curves import DecodingStringFormatter
+from autowisp.project_experiments import ProjectExperiments
+from autowisp.project_paths import resolve_path
 
 from .create_project_view import (  # pylint: disable=unused-import
     CreateProjectView,
     MasterConfigView,
 )
+from .existing_project_views import settle_pending
 from .models import Project
 
 logger = logging.getLogger(__name__)
 
 
+def _list_experiments(project):
+    """
+    Return the project's experiments, for the project list, or why none.
+
+    Read through an engine of its own, without migrating: a project behind
+    the code's revision, or whose server cannot be reached, shows the reason
+    instead, and is migrated only once selected.
+
+    Args:
+        project(Project):    A registered project whose home holds its
+            database.
+
+    Returns:
+        [dict]:    Its experiments, as :func:`plan_experiments_menu` gives
+        them, which says which can be selected; empty for a project
+        registered from an experiment's home.
+
+        str or None:    Why its experiments cannot be listed; None if they
+        are.
+    """
+
+    engine = create_project_engine(get_project_url(project.path))
+    try:
+        check_project_schema(engine)
+        described = ProjectExperiments(
+            engine, project.path
+        ).describe_experiments()
+    except (DatabaseError, OperationalError) as error:
+        return [], str(error)
+    finally:
+        engine.dispose()
+    return plan_experiments_menu(described or [])[0], None
+
+
 def home(request):
     """Display the home page."""
 
+    # First, so that a project whose clone is done is listed with the rest.
+    pending = settle_pending(request)
     display_columns = [
         field.name
         for field in Project._meta.get_fields()  # pylint: disable=no-member, protected-access
@@ -58,11 +105,23 @@ def home(request):
     missing_db_ids = {proj.id for proj in find_missing_databases()}
     context = {
         "columns": display_columns,
-        "projects": {
-            proj.id: [getattr(proj, col) for col in display_columns]
+        # Each project, with its experiments and why they are not listed,
+        # nested under it; none for a project whose database is gone.
+        "projects": [
+            (
+                proj.id,
+                [getattr(proj, col) for col in display_columns],
+                *(
+                    ([], None)
+                    if proj.id in missing_db_ids
+                    else _list_experiments(proj)
+                ),
+            )
             for proj in Project.objects.all()  # pylint: disable=no-member
-        },
+        ],
         "missing_db_ids": missing_db_ids,
+        # Projects being added, whose clone is not done.
+        "pending": pending,
     }
     print(f"Context: {context!r}")  # Debugging output
     return render(request, "home/index.html", context)
@@ -125,6 +184,8 @@ def delete_projects(request):
         id__in=project_ids
     )
     missing_db_ids = {proj.id for proj in find_missing_databases()}
+    # Projects whose experiments could not all be deleted, kept whole.
+    kept_ids = set()
     for project in projects:
         project_home = project.path
 
@@ -133,6 +194,17 @@ def delete_projects(request):
                 "Skipping file deletion for %s: database missing",
                 project.name,
             )
+            continue
+
+        set_project_home(project_home)
+        try:
+            # First, so that a refusal leaves the project as it was.
+            ProjectExperiments(get_db_engine(), project_home).delete_all()
+        except ExperimentError as error:
+            messages.error(
+                request, f"Project {project.name} was not deleted: {error}"
+            )
+            kept_ids.add(project.id)
             continue
 
         if "lightcurves" in file_types:
@@ -167,7 +239,7 @@ def delete_projects(request):
         # keep their directories.
         prune_empty_directories(project_home)
 
-    projects.delete()
+    projects.exclude(id__in=kept_ids).delete()
     request.session.flush()
     return redirect("home:home")
 
@@ -206,11 +278,12 @@ def delete_lightcurves(project_home):
         ).all()
 
     for catalog_fname in catalog_fnames:
-        if not os.path.exists(catalog_fname):
-            logger.warning("Catalog file missing: %s", catalog_fname)
+        catalog_path = resolve_path(catalog_fname)
+        if not os.path.exists(catalog_path):
+            logger.warning("Catalog file missing: %s", catalog_path)
             continue
 
-        catalog = read_catalog_file(catalog_fname)
+        catalog = read_catalog_file(catalog_path)
         for source_id in catalog.index:
             lc_fname = srcid_formatter.format(
                 lc_fname_pattern,
@@ -221,8 +294,8 @@ def delete_lightcurves(project_home):
                 _safe_remove(lc_fname, project_home)
                 logger.info("Deleted lightcurve file: %s", lc_fname)
 
-        _safe_remove(catalog_fname, project_home)
-        logger.info("Deleted lightcurve catalog: %s", catalog_fname)
+        _safe_remove(catalog_path, project_home)
+        logger.info("Deleted lightcurve catalog: %s", catalog_path)
 
 
 def delete_image_products(
@@ -279,17 +352,13 @@ def delete_image_products(
         ).all()
 
     for raw_fname in raw_fnames:
-        if not os.path.exists(raw_fname):
-            logger.warning("Raw FITS file missing, skipping: %s", raw_fname)
+        raw_path = resolve_path(raw_fname)
+        if not os.path.exists(raw_path):
+            logger.warning("Raw FITS file missing, skipping: %s", raw_path)
             continue
 
-        header = get_primary_header(raw_fname)
+        header = get_primary_header(raw_path, add_filename_keywords=True)
         header["PROJHOME"] = project_home
-        base_fname = os.path.basename(raw_fname)
-        for ext in [".fz", ".fits"]:
-            if base_fname.endswith(ext):
-                base_fname = base_fname[: -len(ext)]
-        header["RAWFNAME"] = base_fname
 
         for kind, pattern in patterns.items():
             for channel_name in channel_names:
@@ -301,7 +370,7 @@ def delete_image_products(
                         "Raw FITS header missing keyword required to "
                         "find %s, skipping %s channel %s",
                         kind,
-                        raw_fname,
+                        raw_path,
                         channel_name,
                     )
                     continue
@@ -380,9 +449,10 @@ def delete_master_files(project_home):
                 logger.info("Deleted master file: %s", fpath)
 
     for master_fname, master_type in masters:
-        if os.path.exists(master_fname):
-            _safe_remove(master_fname, project_home)
-            logger.info("Deleted %s master file: %s", master_type, master_fname)
+        master_path = resolve_path(master_fname)
+        if os.path.exists(master_path):
+            _safe_remove(master_path, project_home)
+            logger.info("Deleted %s master file: %s", master_type, master_path)
 
 
 def delete_logs(project_home):
@@ -469,15 +539,22 @@ def find_missing_databases():
         list[Project]:  Projects for which neither database indicator exists.
     """
 
-    missing = []
-    for project in Project.objects.all():  # pylint: disable=no-member
-        sqlite_path = os.path.join(project.path, "autowisp.db")
-        url_file_path = os.path.join(project.path, DB_URL_FNAME)
-        if not os.path.isfile(sqlite_path) and not os.path.isfile(
-            url_file_path
-        ):
-            missing.append(project)
-    return missing
+    return [
+        project
+        for project in Project.objects.all()  # pylint: disable=no-member
+        if not has_project_database(project.path)
+    ]
+
+
+def _report_migration(request, migration):
+    """Tell the user about a migration selecting a project did, if any."""
+
+    if migration is not None and migration["from"] != migration["to"]:
+        messages.add_message(
+            request,
+            messages.WARNING if migration["stale"] else messages.INFO,
+            describe_migration(migration),
+        )
 
 
 def select_project(request, project_id):
@@ -497,20 +574,48 @@ def select_project(request, project_id):
         messages.error(request, str(error))
         return redirect("home:home")
 
-    if migration is not None and migration["from"] != migration["to"]:
-        messages.info(
-            request,
-            f"Updated the project database from {migration['from']} to "
-            f"{migration['to']}."
-            + (
-                f" Previous version saved as {migration['backup']}."
-                if migration["backup"]
-                else ""
-            ),
-        )
+    _report_migration(request, migration)
 
     request.session["project_home"] = project.path
     request.session["project_name"] = project.name
+    # As for an experiment, whose original it names: the experiments menu
+    # links to the experiments through it.
+    request.session["original_id"] = project.id
+
+    return redirect("processing:progress")
+
+
+def select_experiment(request, project_id, name):
+    """Select an experiment of a registered project, if it may be opened.
+
+    The original is opened first, and migrated if behind as selecting it
+    would: its rows say whether the experiment may be opened, and where it
+    is. The experiment is then migrated if behind, as any project is when
+    selected. The session keeps the original's id and the experiment's name,
+    for the checks on every page (``set_project_middleware``) and for going
+    back to the original.
+    """
+
+    request.session.flush()
+    original = Project.objects.get(id=project_id)  # pylint: disable=no-member
+    try:
+        _report_migration(
+            request, set_project_home(original.path, migrate=True)
+        )
+        experiment_home = ProjectExperiments(
+            get_db_engine(), original.path
+        ).get_openable_home(name)
+        _report_migration(
+            request, set_project_home(experiment_home, migrate=True)
+        )
+    except (DatabaseError, ExperimentError) as error:
+        messages.error(request, str(error))
+        return redirect("home:home")
+
+    request.session["project_home"] = experiment_home
+    request.session["project_name"] = f"{original.name} / {name}"
+    request.session["original_id"] = original.id
+    request.session["experiment_name"] = name
 
     return redirect("processing:progress")
 

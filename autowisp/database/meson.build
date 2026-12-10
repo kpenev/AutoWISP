@@ -1,6 +1,8 @@
 py_src = [
   '__init__.py',
   'defaults.py',
+  'existing_project.py',
+  'experiments.py',
   'frozen_row.py',
   'hdf5_file_structure.py',
   'image_processing.py',
@@ -11,9 +13,14 @@ py_src = [
   'lightcurve_processing.py',
   'migrate.py',
   'migrate_cli.py',
+  'pending_projects.py',
   'photref_selection.py',
+  'pipeline_runs.py',
   'processing.py',
+  'project_copy.py',
+  'project_rows.py',
   'provenance_resolver.py',
+  'sessions.py',
   'user_interface.py',
 ]
 

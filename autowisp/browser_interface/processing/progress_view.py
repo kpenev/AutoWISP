@@ -1,14 +1,18 @@
 """Define the view displaying the current processing progress."""
 
 import logging
-import os
-from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, sql
-from psutil import pid_exists
+from sqlalchemy import select
+from django.contrib import messages
 from django.shortcuts import render
 
+from autowisp.browser_interface.core.background import (
+    find_since_launch,
+    get_last_launch,
+)
+from autowisp.browser_interface.core.project_lock import get_lock_refusal
 from autowisp.database.interface import start_db_session
+from autowisp.database.pipeline_runs import find_active_runs
 from autowisp.database.user_interface import (
     get_processing_sequence,
     get_progress,
@@ -18,26 +22,65 @@ from autowisp.error_render import (
     error_counts_by_step,
     open_error_count_for_steps,
 )
-from autowisp.exceptions import get_hostname
 
 # False positive
 # pylint: disable=no-name-in-module
-from autowisp.database.data_model import ImageProcessingProgress, PipelineRun
+from autowisp.database.data_model import (
+    Experiment,
+    ImageProcessingProgress,
+    PipelineRun,
+)
 
 # pylint: enable=no-name-in-module
 
 from autowisp.browser_interface.diagnostics.quantities import (
     get_quantile_names,
 )
+from .experiment_views import (
+    get_experiments_menu,
+    report_finished_operation,
+)
 from .log_views import datetime_fmt
 
 logger = logging.getLogger(__name__)
+
+
+def _describe_running(running_here, db_session):
+    """
+    Return what the runs going here do, as the page names it.
+
+    An operation on experiments is named by its task and the experiment, whose
+    row refers to the operation's run; anything else is processing.
+
+    Args:
+        running_here([PipelineRun]):    The runs going on this machine.
+
+        db_session:    A session on the project's database.
+
+    Returns:
+        str:    E.g. "Create experiment exp1", or "Processing".
+    """
+
+    for pipeline_run in running_here:
+        if pipeline_run.task == PipelineRun.processing_task:
+            continue
+        name = db_session.scalar(
+            select(Experiment.name).filter_by(run_id=pipeline_run.id)
+        )
+        return f"{pipeline_run.task.capitalize()} {name}"
+    return "Processing"
 
 
 def progress(request, await_start=-1):  # pylint: disable=too-many-locals
     """Display the current processing progress."""
 
     print(f"Generating progress page with await start: {await_start}")
+    # Once the operation on experiments launched last is over, it is
+    # reported here, whichever project's page this is; after a create, the
+    # new experiment is shown instead.
+    response = report_finished_operation(request)
+    if response is not None:
+        return response
     context = {"await_start": await_start + 1}
     if 0 <= await_start < 10:
         context = {
@@ -51,6 +94,15 @@ def progress(request, await_start=-1):  # pylint: disable=too-many-locals
             "running": False,
             "refresh_seconds": 0,
         }
+
+    # A locked project offers neither starting a run nor adding images, and
+    # says why here; the views doing either send a refusal back to this page.
+    lock_refusal = get_lock_refusal()
+    context["locked"] = lock_refusal is not None
+    if context["locked"]:
+        messages.info(request, lock_refusal)
+    context["experiments_menu"] = get_experiments_menu(request.session)
+
     with start_db_session() as db_session:
         context["channels"] = sorted(list_channels(db_session))
         channel_index = {
@@ -108,39 +160,29 @@ def progress(request, await_start=-1):  # pylint: disable=too-many-locals
                 ).all()
             ]
 
-        for check_running in db_session.scalars(
-            select(PipelineRun).filter_by(finished=None, host=get_hostname())
-        ).all():
-            # ``started`` is written by ``sql.func.now()``, which SQLite
-            # evaluates as CURRENT_TIMESTAMP -- naive **UTC** -- so it has
-            # to be compared against UTC, not local ``datetime.now()``.
-            elapsed_time = (
-                datetime.now(timezone.utc).replace(tzinfo=None)
-                - check_running.started
+        # Only this machine's runs: the BUI shows what it can start or wait
+        # for here.
+        running_here = find_active_runs(db_session)[0]
+        if running_here:
+            logger.info(
+                "Pipeline processes still running: %s.",
+                ", ".join(str(run.process_id) for run in running_here),
             )
-            # A run that has only just been recorded may not have got as
-            # far as spawning the process we look for, so trust it for the
-            # first minute regardless of the PID check.
-            recently_started = (
-                timedelta(0) <= elapsed_time <= timedelta(seconds=60)
+            context["running"] = True
+            context["running_label"] = _describe_running(
+                running_here, db_session
             )
-            if (
-                pid_exists(check_running.process_id)
-                and check_running.process_id != os.getpid()
-                or recently_started
-            ):
-                logger.info(
-                    "Calibration process with ID %s still exists.",
-                    check_running.process_id,
-                )
-                context["running"] = True
-                context["refresh_seconds"] = 5
-                context["await_start"] = -1
-            else:
-                logger.info("Marking %s as finished", check_running)
-                check_running.finished = (
-                    sql.func.now()  # pylint: disable=not-callable
-                )
+            context["refresh_seconds"] = 5
+            context["await_start"] = -1
+        elif context["running"] and any(
+            find_since_launch(get_last_launch(request.session), db_session)
+        ):
+            # Waiting for a launch that started and ended between two looks,
+            # recording a run, or only an error if refused before its run:
+            # nothing left to wait for.
+            context["running"] = False
+            context["refresh_seconds"] = 0
+            context["await_start"] = -1
 
     # Get selected steps from session if processing
     selected_tokens = set()

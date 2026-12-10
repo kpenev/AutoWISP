@@ -29,6 +29,7 @@ from autowisp.data_reduction.utils import (
     add_aperture_photometry,
     delete_aperture_photometry,
 )
+from autowisp.project_paths import fill_path_template
 
 input_type = "calibrated + dr"
 #: This step records only "started" before it finishes, so that is
@@ -87,13 +88,15 @@ def parse_command_line(*args):
     return parser.parse_args(*args)
 
 
-def get_photometer(configuration):
+def get_photometer(configuration, header):
     """
     Create an instance of SubPixPhot ready to be applied.
 
     Args:
         configuration(dict):    The configuration specifying how to run
             photometry.
+
+        header:    The header of the frame to photometer.
 
     Returns:
         SubPixPhot:
@@ -102,7 +105,7 @@ def get_photometer(configuration):
     """
 
     return SubPixPhot(
-        subpixmap=read_subpixmap(configuration["subpixmap"]),
+        subpixmap=read_subpixmap(configuration["subpixmap"], header),
         apertures=numpy.array(configuration["apertures"]),
         gain=configuration["gain"],
         magnitude_1adu=configuration["magnitude_1adu"],
@@ -114,13 +117,13 @@ def photometer_frame(frame_fname, configuration, mark_start, mark_end):
     """Perform aperture photometry on a single frame."""
 
     _logger.debug("Photometering %s", frame_fname)
-    photometer = get_photometer(configuration)
-    _logger.debug("Created photometer.")
     header = get_primary_header(frame_fname)
+    photometer = get_photometer(configuration, header)
+    _logger.debug("Created photometer.")
     header["FITGROUP"] = configuration["shapefit_group"]
 
     with DataReductionFile(
-        configuration["data_reduction_fname"].format_map(header), "a"
+        fill_path_template(configuration["data_reduction_fname"], header), "a"
     ) as dr_file:
         _logger.debug("Creating input tree for %s", frame_fname)
         io_tree = IOTree(photometer)
@@ -206,7 +209,8 @@ def cleanup_interrupted(interrupted, configuration):
         header = get_primary_header(frame_fname)
 
         with DataReductionFile(
-            configuration["data_reduction_fname"].format_map(header), "a"
+            fill_path_template(configuration["data_reduction_fname"], header),
+            "a",
         ) as dr_file:
             dr_path_substitutions = {
                 version_name

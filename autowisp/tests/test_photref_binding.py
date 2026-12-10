@@ -18,7 +18,6 @@ import logging
 import tempfile
 import unittest
 from argparse import Namespace
-from datetime import datetime
 from os import makedirs, path
 
 import numpy
@@ -39,20 +38,12 @@ from autowisp.database.data_model import (
     ImageType,
     MasterFile,
     MasterType,
-    ObservingSession,
     Step,
-    Target,
-)
-from autowisp.database.data_model.provenance import (
-    Camera,
-    CameraChannel,
-    CameraType,
-    Observer,
-    Telescope,
-    TelescopeType,
 )
 
 # pylint: enable=no-name-in-module
+from autowisp.project_paths import PROJHOME_MARKER, resolve_path
+from autowisp.tests.database_fixtures import add_cameras, add_observing_session
 
 
 class PhotrefBindingProject(unittest.TestCase):
@@ -113,9 +104,9 @@ class PhotrefBindingProject(unittest.TestCase):
 
     @classmethod
     def _raw_fname(cls, name):
-        """Return the raw frame filename of the image with the given name."""
+        """Return the raw frame of the image with the given name, as stored."""
 
-        return path.join(cls._tmp.name, "RAW", f"{name}.fits")
+        return f"{PROJHOME_MARKER}/RAW/{name}.fits"
 
     @classmethod
     def _add_raw_image(cls, db_session, name, session_id, exposure):
@@ -127,7 +118,7 @@ class PhotrefBindingProject(unittest.TestCase):
         header["EXPTIME"] = exposure
         fits.PrimaryHDU(
             data=numpy.zeros((4, 4), dtype=numpy.float32), header=header
-        ).writeto(cls._raw_fname(name))
+        ).writeto(resolve_path(cls._raw_fname(name)))
 
         # False positive: the declarative models are callable.
         # pylint: disable=not-callable
@@ -166,62 +157,9 @@ class PhotrefBindingProject(unittest.TestCase):
     def _add_session(cls, db_session):
         """Add the equipment and the observing session, return its id."""
 
-        # pylint: disable=not-callable
-        camera_type = CameraType(
-            make="Test",
-            model="2-channel",
-            version="1",
-            x_resolution=4,
-            y_resolution=4,
-            pixel_size=1.0,
-            notes="",
+        return add_observing_session(
+            db_session, "night", add_cameras(db_session, ("R", "G"))[0]
         )
-        telescope_type = TelescopeType(
-            make="Test", model="lens", version="1", f_ratio=2.0, focal_length=50
-        )
-        observer = Observer(name="observer")
-        target = Target(name="field")
-        db_session.add_all([camera_type, telescope_type, observer, target])
-        db_session.flush()
-        for offset, name in enumerate(("R", "G")):
-            db_session.add(
-                CameraChannel(
-                    camera_type_id=camera_type.id,
-                    name=name,
-                    x_offset=offset,
-                    y_offset=0,
-                    x_step=2,
-                    y_step=1,
-                )
-            )
-        camera = Camera(
-            camera_type_id=camera_type.id, serial_number="camera", notes=""
-        )
-        telescope = Telescope(
-            telescope_type_id=telescope_type.id,
-            serial_number="telescope",
-            notes="",
-        )
-        db_session.add_all([camera, telescope])
-        db_session.flush()
-
-        # Mount and observatory are never read, and SQLite does not enforce
-        # the foreign keys left dangling.
-        session = ObservingSession(
-            observer_id=observer.id,
-            camera_id=camera.id,
-            telescope_id=telescope.id,
-            mount_id=1,
-            observatory_id=1,
-            target_id=target.id,
-            label="night",
-            start_time_utc=datetime(2023, 3, 1, 20, 0, 0),
-            end_time_utc=datetime(2023, 3, 1, 23, 0, 0),
-        )
-        # pylint: enable=not-callable
-        db_session.add(session)
-        db_session.flush()
-        return session.id
 
     @classmethod
     def _add_photref(cls, db_session, session_id):
@@ -239,7 +177,8 @@ class PhotrefBindingProject(unittest.TestCase):
             },
         )
 
-        cls._photref_fname = path.join(cls._tmp.name, "DR", "ref_R.h5")
+        # As record_single_photref() stores it, and magfit is given it.
+        cls._photref_fname = f"{PROJHOME_MARKER}/DR/ref_R.h5"
         with DataReductionFile(cls._photref_fname, "w") as dr_file:
             dr_file.initialize(
                 fits.Header(
@@ -250,7 +189,6 @@ class PhotrefBindingProject(unittest.TestCase):
                         "EXPTIME": 30.0,
                         # Named by the default master file name formats.
                         "FNUM": 100,
-                        "PROJHOME": cls._tmp.name,
                     }
                 )
             )

@@ -1,13 +1,15 @@
 """Autowisp unit-test init."""
 
 from collections.abc import Sequence
-from os import path, makedirs, environ
+from os import path, makedirs, environ, dup, fdopen, remove
+from pathlib import PurePath
 from subprocess import run, PIPE, STDOUT
 from shutil import copytree, copy, move, rmtree
 from tempfile import TemporaryDirectory
 from glob import glob
 import atexit
 import logging
+import sys
 
 import platformdirs
 import sqlalchemy
@@ -59,8 +61,11 @@ environ.pop("AUTOWISP_BUI_DB_URL", None)
 from autowisp.database.interface import (
     set_project_home,
     initialize_cmdline_database,
+    create_project_engine,
+    get_sqlite_url,
     DB_URL_FNAME,
 )
+from autowisp.database.project_copy import copy_project_database
 from autowisp.database.user_interface import import_json_to_survey
 from autowisp.database.initialize_database import initialize_database
 
@@ -130,30 +135,35 @@ class AutoWISPTestCase(FloatTestCase):
     # meant to exercise the live query, set this False.
     stage_catalog_cache = True
 
+    # The observing session's identifiers, which the engine adds to the
+    # header at calibration (ImageProcessingManager._get_extra_header).
+    # Steps run on their own have no session, so their outputs lack them,
+    # while the test data, whose headers carry them, are compared with both.
+    _engine_header_keys = {
+        "TARGETID",
+        "TELSCPID",
+        "CAMERAID",
+        "OBSSSNID",
+        "OBSERVER",
+    }
+
     # Header keys whose presence and value must NOT be required to
     # match between the two files:
     #
+    # - ``DATASUM``, ``CHECKSUM``, ``M{BIAS,DARK,FLAT}SHA`` -- hashes of
+    #   data, which is compared within a tolerance, not bit for bit.
     # - ``EXTEND`` -- structural, not data.
     # - ``CALGITID`` -- git commit of the calibration code.
     # - ``COMMENT`` -- free-form text.
-    # - ``M{BIAS,DARK,FLAT}SHA`` -- hash of master files.
-    # - ``TARGETID``, ``TELSCPID``, ``CAMERAID``, ``OBSSSNID``,
-    #   ``OBSERVER`` -- DB row identifiers written by the pipeline's
-    #   ``add_images_to_db`` step but absent from the per-step CLI
-    #   flow used to produce the test_data fixtures.
+    # - ``_engine_header_keys``, unless the test runs the engine.
     _ignore_header_keys = {
         "DATASUM",
         "CHECKSUM",
         "CALGITID",
         "COMMENT",
         "EXTEND",
-        "TARGETID",
-        "TELSCPID",
-        "CAMERAID",
-        "OBSSSNID",
-        "OBSERVER",
-        "PROJHOME",
     } | {f"M{master.upper()}SHA" for master in ("bias", "dark", "flat")}
+    _ignore_header_keys |= _engine_header_keys
 
     # Keys whose stored value must be evaluated with ``asteval`` before
     # the comparison. Subclasses can extend this set.
@@ -168,8 +178,10 @@ class AutoWISPTestCase(FloatTestCase):
             header1, header2:    The ``astropy.io.fits.Header`` objects.
         """
 
+        # Blank cards are padding, e.g. left by converting paths in place.
         keys = [
-            set(h.keys()) - self._ignore_header_keys for h in (header1, header2)
+            {key for key in h.keys() if key.strip()} - self._ignore_header_keys
+            for h in (header1, header2)
         ]
         self.assertTrue(
             keys[0] == keys[1],
@@ -178,9 +190,10 @@ class AutoWISPTestCase(FloatTestCase):
             f"    Only in {fname2}: {keys[1] - keys[0]}",
         )
 
-        master_fname_keys = {
-            f"M{tp.upper()}FNM" for tp in ("bias", "dark", "flat")
-        }
+        # File names are in stored form on both sides, {PROJHOME}/..., so
+        # they are compared whole: the master and the frames a file was made
+        # from must be the same files of the project, not merely namesakes.
+        # The frames a master was stacked from may come in any order.
         original_files = [set(), set()]
         aeval = Interpreter()
 
@@ -188,17 +201,9 @@ class AutoWISPTestCase(FloatTestCase):
             if key.strip() == "" or key in self._ignore_header_keys:
                 continue
             other = header2[key]
-            if key in master_fname_keys:
-                self.assertEqual(
-                    path.basename(other),
-                    path.basename(value),
-                    f"Master {key[1:-3].lower()} does not match between "
-                    f"{fname1} and {fname2}: "
-                    f"{path.basename(value)!r} vs {path.basename(other)!r}.",
-                )
-            elif key.startswith("ORIGF"):
-                original_files[0].add(path.basename(value))
-                original_files[1].add(path.basename(other))
+            if key.startswith("ORIGF"):
+                original_files[0].add(value)
+                original_files[1].add(other)
             elif key in self._evaluated_header_keys:
                 evaluated = [aeval(str(v)) for v in (value, other)]
                 msg = (
@@ -357,9 +362,71 @@ class AutoWISPTestCase(FloatTestCase):
             for test, _ in getattr(result, group, ())
         )
 
+    def _release_process_files(self):
+        """
+        Close the files in the project a step run in this process left open.
+
+        :func:`~autowisp.multiprocessing_util.setup_process` points the
+        logging and the standard output and error at files in the project,
+        until it is next called. A step run in the test's own process, e.g.
+        through the engine, so keeps them open after it ends, and Windows
+        refuses to delete an open file. The standard streams go back to the
+        process's own, whose stream objects ``setup_process`` closed.
+        """
+
+        def is_in_project(fname):
+            """Is ``fname`` a file name inside the processing directory?"""
+
+            return isinstance(fname, str) and PurePath(fname).is_relative_to(
+                self.processing_directory
+            )
+
+        for handler in logging.root.handlers[:]:
+            if is_in_project(getattr(handler, "baseFilename", None)):
+                logging.root.removeHandler(handler)
+                handler.close()
+        if is_in_project(getattr(sys.stdout, "name", None)):
+            # setup_process makes standard error the same stream.
+            sys.stdout.close()
+            sys.stdout = fdopen(dup(1), "w", encoding="utf-8", buffering=1)
+            sys.stderr = fdopen(dup(2), "w", encoding="utf-8", buffering=1)
+
+    @staticmethod
+    def _save_server_database(destination):
+        """
+        Save the server database under test with a failed test's directory.
+
+        The next test empties it, and the server is gone with the CI job, so
+        without a copy a failure on a server leaves only its logs. It is
+        saved as ``autowisp.db``, in place of ``autowisp_db.url``, so that
+        the directory opens as a project of its own. A copy that fails says
+        why instead of raising: the processing directory must still be
+        removed, or the next test fails too.
+
+        Args:
+            destination(str):    The failed test's copy of the processing
+                directory.
+        """
+
+        source_engine = create_project_engine(server_test_url())
+        target_engine = create_project_engine(get_sqlite_url(destination))
+        try:
+            copy_project_database(
+                source_engine, target_engine, copy_experiments=True
+            )
+        # Whatever stops the copy, the test's own failure is what matters.
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            print(f"Could not save the server database: {error!r}")
+        else:
+            remove(path.join(destination, DB_URL_FNAME))
+        finally:
+            source_engine.dispose()
+            target_engine.dispose()
+
     def tearDown(self):
         """Remove the processing directory."""
 
+        self._release_process_files()
         print(f"Tearing down processing in {self.processing_directory!r}")
         if self.preserve_failed_processing and self._test_failed():
             # Preserve every failed test in its own subdirectory (keyed by
@@ -372,6 +439,8 @@ class AutoWISPTestCase(FloatTestCase):
             if path.exists(destination):
                 rmtree(destination, ignore_errors=False)
             copytree(self.processing_directory, destination)
+            if server_test_url() is not None:
+                self._save_server_database(destination)
         if self.preserve_processing_dir is not None:
             destination = path.join(
                 self.preserve_processing_dir,
@@ -384,8 +453,19 @@ class AutoWISPTestCase(FloatTestCase):
             rmtree(self.processing_directory)
 
     def run_step(self, command):
-        """Run a calibration step and check the return code."""
+        """
+        Run a step from the command line and check the return code.
 
+        Args:
+            command([str]):    The step's command and its arguments, without
+                the project home, which is inserted as the first positional:
+                the processing directory.
+
+        Returns:
+            None
+        """
+
+        command = [command[0], self.processing_directory] + list(command[1:])
         calib_process = run(
             command,
             cwd=self.processing_directory,

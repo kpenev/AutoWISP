@@ -37,6 +37,7 @@ from sqlalchemy import event, inspect as sa_inspect, text
 
 from autowisp.database.data_model import timestamp_trigger_ddl
 from autowisp.database.data_model.base import DataModelBase
+from autowisp.database.experiments import ExperimentRecords
 from autowisp.exceptions import DatabaseError
 
 BASELINE_REVISION = "0001_baseline"  # pylint: disable=invalid-name
@@ -76,7 +77,7 @@ def _apply_additive_migrations(connection):
 
     Args:
         connection:    An open connection to the project database, inside a
-            transaction held by :func:`_locked_connection`.
+            transaction held by :func:`locked_connection`.
 
     Returns:
         None
@@ -177,6 +178,38 @@ def _is_known_revision(revision):
     return True
 
 
+def check_known_revision(engine):
+    """Raise if the project database was migrated by a newer AutoWISP.
+
+    Accepts a database this version can migrate: one at its head, behind
+    it, or predating the migration system.
+
+    Args:
+        engine:    The SQLAlchemy engine for the project database.
+
+    Returns:
+        str or None:    The revision the database is at, None if it predates
+        the migration system.
+
+    Raises:
+        DatabaseError:    If the database is at a revision the installed
+            migration scripts do not include.
+    """
+
+    current = get_project_revision(engine)
+    # The head, the usual case, is known without walking the scripts.
+    if current not in (None, get_head_revision()) and not _is_known_revision(
+        current
+    ):
+        raise DatabaseError(
+            f"The project database is at revision {current}, which this "
+            "version of AutoWISP does not know about: it was migrated by a "
+            "newer version. Upgrade AutoWISP -- migrating will not help, and "
+            "this install cannot safely write to that schema."
+        )
+    return current
+
+
 def check_project_schema(engine):
     """Raise unless the project database is at the current head revision.
 
@@ -192,18 +225,10 @@ def check_project_schema(engine):
             disagrees with the installed migration scripts.
     """
 
-    current = get_project_revision(engine)
     head = get_head_revision()
+    current = check_known_revision(engine)
     if current == head:
         return
-
-    if current is not None and not _is_known_revision(current):
-        raise DatabaseError(
-            f"The project database is at revision {current}, which this "
-            "version of AutoWISP does not know about: it was migrated by a "
-            "newer version. Upgrade AutoWISP -- migrating will not help, and "
-            "this install cannot safely write to that schema."
-        )
 
     if current is None:
         state = "it predates the migration system and has not been baselined"
@@ -229,12 +254,22 @@ def _sqlite_immediate(engine):
 
     Turning off the driver's implicit transaction handling is the documented
     SQLAlchemy recipe for controlling SQLite's ``BEGIN``.
+
+    Foreign keys go unchecked for the migration, as Alembic advises. Batch
+    mode rebuilds a table by copying it and dropping the original, and with
+    the check on, the drop would act on the rows referring to the table:
+    refuse, or cascade and delete them (``image_master_selection`` cascades
+    from ``master_type``). The pragma does nothing inside a transaction, so
+    it is issued here, the one moment before ``BEGIN`` when none is open,
+    overriding :func:`~autowisp.database.interface.enforce_sqlite_foreign_keys`
+    for this connection only.
     """
 
     def disable_implicit_begin(dbapi_connection, _record):
         dbapi_connection.isolation_level = None
 
     def begin_immediate(connection):
+        connection.exec_driver_sql("PRAGMA foreign_keys = OFF")
         connection.exec_driver_sql("BEGIN IMMEDIATE")
 
     event.listen(engine, "connect", disable_implicit_begin)
@@ -247,7 +282,7 @@ def _sqlite_immediate(engine):
 
 
 @contextmanager
-def _locked_connection(engine):
+def locked_connection(engine):
     """Yield a connection in a transaction, with the migration lock held.
 
     Alembic has no locking of its own -- two concurrent ``upgrade`` calls
@@ -419,7 +454,66 @@ def restore_timestamp_triggers(connection):
     return restored
 
 
-def migrate_project(engine, *, assume_backed_up=False):
+def _check_foreign_keys(connection):
+    """Raise if any row of an SQLite project refers to a row that is not there.
+
+    SQLite projects were never made to check their foreign keys, so one may
+    hold such rows. Now that every connection checks them, the first write
+    touching one would fail, part way through a run and long after whatever
+    left it behind. Migrating is when a project first meets the check, so
+    this is where it is told.
+
+    A server has always checked them, so only SQLite is looked at.
+
+    Args:
+        connection:    An open connection, inside the caller's migration
+            lock, so that raising rolls the whole migration back.
+
+    Raises:
+        DatabaseError:    Naming each broken key and the rows breaking it.
+    """
+
+    if connection.dialect.name != "sqlite":
+        return
+
+    broken = {}
+    for table, rowid, _parent, key_id in connection.exec_driver_sql(
+        "PRAGMA foreign_key_check"
+    ):
+        broken.setdefault((table, key_id), []).append(rowid)
+    if not broken:
+        return
+
+    report = []
+    for (table, key_id), rowids in sorted(broken.items()):
+        # (id, seq, table, from, to, on_update, on_delete, match), one row
+        # per column of the key, the key identified by its id.
+        key_columns = [
+            column
+            for column in connection.exec_driver_sql(
+                f'PRAGMA foreign_key_list("{table}")'
+            )
+            if column[0] == key_id
+        ]
+        shown = ", ".join(str(rowid) for rowid in rowids[:10])
+        if len(rowids) > 10:
+            shown += f" and {len(rowids) - 10} more"
+        report.append(
+            f"{table}({', '.join(column[3] for column in key_columns)}) -> "
+            f"{key_columns[0][2]}"
+            f"({', '.join(str(column[4]) for column in key_columns)}): "
+            f"{len(rowids)} row(s), rowid {shown}"
+        )
+
+    raise DatabaseError(
+        "The project database holds rows referring to rows that do not "
+        "exist, which AutoWISP now refuses to work with. The migration has "
+        "been rolled back, leaving the database as it was. Delete or "
+        "correct these rows, then migrate again:\n    " + "\n    ".join(report)
+    )
+
+
+def migrate_project(engine, project_home, *, assume_backed_up=False):
     """Bring a project database up to the current head revision.
 
     The only function here that mutates. Handles three cases:
@@ -430,8 +524,16 @@ def migrate_project(engine, *, assume_backed_up=False):
       ``0001_baseline``, then upgrade;
     - **empty** -- create the schema and stamp head.
 
+    A project with experiments keeps them mergeable across the migration
+    (:meth:`~autowisp.database.experiments.ExperimentRecords.keep_mergeable`),
+    marking stale those the project had already changed since.
+
     Args:
         engine:    The SQLAlchemy engine for the project database.
+
+        project_home(str):    The project's home directory, which revisions
+            that convert stored paths need. Passed to them as
+            ``config.attributes["project_home"]``.
 
         assume_backed_up(bool):    Required to migrate a server database.
             SQLite databases are copied aside automatically, but a
@@ -439,18 +541,22 @@ def migrate_project(engine, *, assume_backed_up=False):
             proceeding without a backup has to be a deliberate choice.
 
     Returns:
-        dict:    ``{"from": ..., "to": ..., "backup": ...}``. ``from`` equals
-        ``to`` if the database was already current. Which revisions ran in
-        between is Alembic's business, not something worth recomputing here.
+        dict:    ``{"from": ..., "to": ..., "backup": ..., "stale": [...]}``.
+        ``from`` equals ``to`` if the database was already current. Which
+        revisions ran in between is Alembic's business, not something worth
+        recomputing here. ``stale`` names the experiments marked stale.
+        :func:`describe_migration` puts it in words.
 
     Raises:
         DatabaseError:    If a server database is migrated without
-            ``assume_backed_up``, or the migration lock cannot be taken.
+            ``assume_backed_up``, the migration lock cannot be taken, or an
+            SQLite database holds rows breaking its foreign keys (see
+            :func:`_check_foreign_keys`).
     """
 
     current = get_project_revision(engine)
     head = get_head_revision()
-    result = {"from": current, "to": head, "backup": None}
+    result = {"from": current, "to": head, "backup": None, "stale": []}
     if current == head:
         # Already current, but possibly damaged by rebuilds an earlier
         # release performed, so it would otherwise never be repaired: the
@@ -459,7 +565,7 @@ def migrate_project(engine, *, assume_backed_up=False):
         with engine.connect() as connection:
             damaged = bool(_missing_timestamp_triggers(connection))
         if damaged:
-            with _locked_connection(engine) as connection:
+            with locked_connection(engine) as connection:
                 restore_timestamp_triggers(connection)
         return result
 
@@ -481,7 +587,7 @@ def migrate_project(engine, *, assume_backed_up=False):
         return result
 
     config = _alembic_config()
-    with _locked_connection(engine) as connection:
+    with locked_connection(engine) as connection:
         # Re-read now that the lock is held. The check above was an unlocked
         # fast path, and another migrator may have finished while this one
         # waited -- without this it would redo work already done, and stamp
@@ -503,11 +609,56 @@ def migrate_project(engine, *, assume_backed_up=False):
             result["from"] = BASELINE_REVISION
 
         config.attributes["connection"] = connection
-        alembic.command.upgrade(config, "head")
+        config.attributes["project_home"] = project_home
+        # The checks below are inside, so that a project they reject rolls
+        # back before the experiments' new fingerprint is computed.
+        with ExperimentRecords(engine, project_home).keep_mergeable(
+            connection
+        ) as stale:
+            alembic.command.upgrade(config, "head")
 
-        # Whatever the revisions just did, leave the triggers correct. A
-        # rebuild drops them silently, so this cannot be left to each
-        # revision to remember.
-        restore_timestamp_triggers(connection)
+            # Whatever the revisions just did, leave the triggers correct. A
+            # rebuild drops them silently, so this cannot be left to each
+            # revision to remember.
+            restore_timestamp_triggers(connection)
+
+            # Last, so that it covers whatever the revisions left as well as
+            # what the project already held.
+            _check_foreign_keys(connection)
+        result["stale"] = stale
 
     return result
+
+
+def describe_migration(result):
+    """
+    Return what a migration did, in words, for whoever started it.
+
+    The one wording of a migration's result: ``wisp-migrate`` prints it, and
+    the browser interface shows it when a project is selected.
+
+    Args:
+        result(dict):    What :func:`migrate_project` returned.
+
+    Returns:
+        str:    The revisions migrated from and to, the backup made, and the
+            experiments marked stale.
+    """
+
+    if result["from"] == result["to"]:
+        return f"The project database is up to date at {result['to']}."
+
+    description = (
+        f"Updated the project database from {result['from']} to "
+        f"{result['to']}."
+    )
+    if result["backup"]:
+        description += f" The previous version is saved as {result['backup']}."
+    if result["stale"]:
+        description += (
+            " The project had changed since these experiments were created, "
+            "so they can no longer be merged: "
+            + ", ".join(result["stale"])
+            + ". Resetting their processing brings them up to date."
+        )
+    return description

@@ -327,8 +327,7 @@ class AutoWISPError(Exception):
         self.details = dict(details or {})
 
     def __reduce__(self):
-        """Pickle by restoring ``__dict__`` rather than re-running
-        ``__init__``.
+        """Pickle by restoring ``__dict__``, not by re-running ``__init__``.
 
         Subclasses (e.g. :class:`StepError`) accept keyword-only
         arguments and carry context attributes that are not part of
@@ -599,6 +598,18 @@ class PhotrefBindingError(PipelineError):
 
 class DependencyResolutionError(PipelineError):
     """Failure resolving processing-step dependencies."""
+
+
+class ProjectLockedError(PipelineError):
+    """A change refused because the project has experiments not yet stale."""
+
+
+class ExperimentError(PipelineError):
+    """An operation on experiments refused, or unable to complete."""
+
+
+class LogLookupError(PipelineError):
+    """No log, or several that cannot be told apart, found for a run."""
 
 
 # --- BUI-level exceptions. --------------------------------------------

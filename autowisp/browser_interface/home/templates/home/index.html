@@ -5,6 +5,10 @@
 AutoWISP Projects
 {% endblock header_title %}
 
+{% block extra_head %}
+<link rel="stylesheet" href="{% static 'home/css/project_list.css' %}">
+{% endblock extra_head %}
+
 {% block app_title %}
 Projects
 {% endblock app_title %}
@@ -32,6 +36,14 @@ Projects
                 lcars-u-1-2"
          id="tutorial-new-project">
         New Project
+    </div>
+</a>
+<a href="{% url 'home:add_existing_project' %}">
+    <div class="lcars-element
+                button
+                lcars-husk-bg
+                lcars-u-1-2">
+        Add Existing Project
     </div>
 </a>
 <div class="lcars-element
@@ -69,10 +81,9 @@ Projects
         </tr>
     </thead>
     <tbody class="lcars-table select-row">
-        {% for project_id, project_data in projects.items %}
+        {% for project_id, project_data, experiments, experiments_refusal in projects %}
         {% if project_id in missing_db_ids %}
-        <tr style="color: grey; cursor: default; opacity: 0.6;"
-            title="Project data not found on disk">
+        <tr class="unavailable" title="Project data not found on disk">
             <td onclick="event.stopPropagation()">
                 <input type="checkbox" name="project_ids"
                        value="{{ project_id }}">
@@ -95,10 +106,102 @@ Projects
             {% endfor %}
         </tr>
         {% endif %}
+        {% comment %} The project's experiments, nested under it: tree lines
+           drawn in the name column, which the experiment's name takes; its
+           state goes under the description. Only selecting, which one being
+           worked on by an operation does not offer. {% endcomment %}
+        {% for experiment in experiments %}
+        {% if experiment.selectable %}
+        {% url 'home:select_experiment' project_id=project_id name=experiment.name as experiment_url %}
+        <tr class="experiment-row{% if forloop.last %} last{% endif %}"
+            onclick="window.location='{{ experiment_url }}'">
+        {% else %}
+        <tr class="experiment-row unavailable{% if forloop.last %} last{% endif %}">
+        {% endif %}
+            <td></td>
+            {% for column in columns %}
+            {% if column == 'name' %}
+            <td class="experiment-name">{{ experiment.name }}</td>
+            {% elif column == 'created' %}
+            <td>{{ experiment.created }}</td>
+            {% elif column == 'description' %}
+            <td>{% include 'processing/_experiment_state.html' %}</td>
+            {% else %}
+            <td></td>
+            {% endif %}
+            {% endfor %}
+        </tr>
+        {% endfor %}
+        {% if experiments_refusal %}
+        <tr class="experiment-row unavailable last">
+            <td></td>
+            {% for column in columns %}
+            {% if column == 'name' %}
+            <td class="experiment-name">Experiments not listed</td>
+            {% elif column == 'description' %}
+            <td>{{ experiments_refusal }}</td>
+            {% else %}
+            <td></td>
+            {% endif %}
+            {% endfor %}
+        </tr>
+        {% endif %}
+        {% endfor %}
+        {% comment %} Projects being added, until their clone is done: not
+           selectable, their state under the description, with a Dismiss
+           once the clone is over. Dismiss submits a form of its own, after
+           this one, which a form cannot hold. {% endcomment %}
+        {% for addition in pending %}
+        <tr class="unavailable">
+            <td></td>
+            {% for column in columns %}
+            {% if column == 'name' %}
+            <td>{{ addition.name }}</td>
+            {% elif column == 'path' %}
+            <td>{{ addition.home }}</td>
+            {% elif column == 'description' %}
+            <td>
+                {% if addition.state == 'cloning' %}
+                Cloning its database&hellip;
+                {% elif addition.state == 'failed' %}
+                Cloning its database failed: {{ addition.message }}
+                Its log: {{ addition.log }}
+                {% elif addition.state == 'interrupted' %}
+                Cloning its database was interrupted.
+                {% if addition.target %}
+                {{ addition.target }} may hold the start of the clone: empty
+                it before cloning into it again.
+                {% endif %}
+                Its log: {{ addition.log }}
+                {% else %}
+                Cloning its database never started: see {{ addition.log }}
+                {% endif %}
+                {% if addition.state != 'cloning' %}
+                <button type="submit"
+                        form="dismiss-{{ addition.id }}"
+                        class="dismiss-button lcars-chestnut-rose-bg">
+                    Dismiss
+                </button>
+                {% endif %}
+            </td>
+            {% else %}
+            <td></td>
+            {% endif %}
+            {% endfor %}
+        </tr>
         {% endfor %}
     </tbody>
 </table>
 </form>
+{% for addition in pending %}
+{% if addition.state != 'cloning' %}
+<form id="dismiss-{{ addition.id }}"
+      method="post"
+      action="{% url 'home:dismiss_pending_project' pending_id=addition.id %}">
+    {% csrf_token %}
+</form>
+{% endif %}
+{% endfor %}
 {% endblock main %}
 
 {% block scripts %}

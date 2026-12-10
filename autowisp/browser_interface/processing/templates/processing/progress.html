@@ -12,12 +12,20 @@ AutoWISP Reductions Progress
       href="{% static 'processing/css/progress_bar.css' %}">
 <link rel="stylesheet" href="{% static 'css/navbar.css' %}">
 <link rel="stylesheet" href="{% static 'processing/css/checkboxes.css' %}">
+<link rel="stylesheet" href="{% static 'css/popover_menu.css' %}">
+<script defer src="{% static 'js/popover_menu.js' %}"></script>
 <script defer src="{% static 'processing/js/progress.js' %}"></script>
 {% endblock extra_head %}
 
 {% block app_title %}
 Processing Progress
 {% endblock app_title %}
+
+{% block header_bar_extra %}
+{% if experiments_menu %}
+{% include 'processing/_experiments_menu.html' %}
+{% endif %}
+{% endblock header_bar_extra %}
 
 {% block left_menu %}
 {% if running %}
@@ -31,9 +39,23 @@ Processing Progress
 <div class="lcars-element
             lcars-golden-tanoi-bg
             lcars-u-1-2">
-    Processing
+    {{ running_label }}
 </div>
 {% endif %}
+{% elif locked %}
+<!-- Locked by experiments: the message area says which, and how to release
+     them. A second click leads to the confirmation of unlocking, as starting
+     over pending errors takes one (handled in progress.js). -->
+<a href="{% url 'processing:confirm_experiment_operation' %}?command=unlock">
+    <div class="lcars-element
+                button
+                lcars-golden-tanoi-bg
+                lcars-u-1-2"
+         data-confirm-click="1"
+         data-confirm-text="Click again to unlock">
+        Locked by experiments
+    </div>
+</a>
 {% else %}
 <!-- Submit Start Processing with selected steps. When open processing
      errors exist the button turns red and requires a second click to
@@ -45,7 +67,7 @@ Processing Progress
                lcars-u-1-2"
         id="tutorial-start-processing"
         {% if gate_error_count %}
-        data-confirm-start="1"
+        data-confirm-click="1"
         data-confirm-text="Click again to start anyway"
         {% endif %}>
     {% if gate_error_count %}
@@ -56,15 +78,17 @@ Processing Progress
 </button>
 {% endif %}
 
+{% if not locked %}
 <a href="{% url 'processing:select_raw_images' %}" id="tutorial-add-images-link">
-    <div class="lcars-element 
-                              button 
+    <div class="lcars-element
+                              button
                               lcars-husk-bg
                               lcars-u-1"
          id="tutorial-add-images">
         Add New Images
     </div>
 </a>
+{% endif %}
 {% endblock left_menu %}
 
 {% block main %}

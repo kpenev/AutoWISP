@@ -10,6 +10,7 @@ import pandas
 
 from autowisp.fits_utilities import get_primary_header
 from autowisp.data_reduction.data_reduction_file import DataReductionFile
+from autowisp.project_paths import resolve_path
 from autowisp.iterative_rejection_util import (
     iterative_rejection_average,
     iterative_rej_polynomial_fit,
@@ -19,9 +20,9 @@ from autowisp.iterative_rejection_util import (
 
 def eval_iterative_rejection_average(*args, **kwargs):
     """
-    Allow using
-    :func:`~autowisp.iterative_rejection_util.iterative_rejection_average`
-    in evaluators.
+    Allow using an iterative rejection average in evaluators.
+
+    See :func:`~autowisp.iterative_rejection_util.iterative_rejection_average`.
     """
 
     return iterative_rejection_average(*args, **kwargs)[0]
@@ -29,9 +30,9 @@ def eval_iterative_rejection_average(*args, **kwargs):
 
 def eval_iterative_rej_polynomial_fit(x, y, *args, **kwargs):
     """
-    Allow using
-    :func:`~autowisp.iterative_rejection_util.iterative_rej_polynomial_fit`
-    in evaluators.
+    Allow using an iterative rejection polynomial fit in evaluators.
+
+    See :func:`~autowisp.iterative_rejection_util.iterative_rej_polynomial_fit`.
     """
 
     finite = numpy.isfinite(x)
@@ -45,9 +46,10 @@ def eval_iterative_rej_polynomial_fit(x, y, *args, **kwargs):
 
 def eval_iterative_rej_smoothing_spline(x, *args, **kwargs):
     """
-    Allow using
-    :func:`~autowisp.iterative_rejection_util.iterative_rej_smoothing_spline`
-    in evaluators.
+    Allow using an iterative rejection smoothing spline in evaluators.
+
+    See
+    :func:`~autowisp.iterative_rejection_util.iterative_rej_smoothing_spline`.
     """
 
     spline = iterative_rej_smoothing_spline(x, *args, **kwargs)
@@ -188,12 +190,13 @@ class Evaluator(EvaluatorBase):
             elif isinstance(data_entry, pandas.DataFrame):
                 for varname in data_entry:
                     self.symtable[varname] = data_entry[varname].to_numpy()
-            elif isinstance(data_entry, str) and path.exists(data_entry):
-                if path.splitext(data_entry)[-1] in [".h5", ".hdf5"]:
-                    with DataReductionFile(data_entry, "r") as dr_file:
+            elif isinstance(data_entry, str):
+                fname = resolve_path(data_entry)
+                if path.splitext(fname)[-1] in [".h5", ".hdf5"]:
+                    with DataReductionFile(fname, "r") as dr_file:
                         self.__init__(dr_file.get_frame_header())
                 else:
-                    with fits.open(data_entry, "readonly") as opened_fits:
+                    with fits.open(fname, "readonly") as opened_fits:
                         self.__init__(get_primary_header(opened_fits))
             elif isinstance(data_entry, fits.HDUList):
                 self.__init__(get_primary_header(data_entry))

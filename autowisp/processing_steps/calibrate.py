@@ -23,6 +23,7 @@ from autowisp.image_calibration.fits_util import (
     get_raw_header,
     add_channel_keywords,
 )
+from autowisp.project_paths import fill_path_template, resolve_path
 
 input_type = "raw"
 #: This step records only "started" before it finishes, so that is
@@ -250,6 +251,7 @@ def parse_command_line(*args):
         parser.add_argument(
             "--master-" + master,
             nargs="+",
+            path="channel",
             default=None,
             action=ParseChannelDependentAction,
             help="The master "
@@ -265,6 +267,7 @@ def parse_command_line(*args):
         "--master-mask",
         default=None,
         nargs="+",
+        path="channel",
         action=ParseChannelDependentAction,
         help="Mask(s) to apply, indicating pixel quality. All pixels are "
         'considered "good" if no mask is specified. If multiple channel images '
@@ -275,6 +278,7 @@ def parse_command_line(*args):
     )
     parser.add_argument(
         "--calibrated-fname",
+        path=True,
         default="{PROJHOME}/CAL/{RAWFNAME}_{CLRCHNL}.fits.fz",
         help="Format string to generate the filenames for saving the "
         "calibrated images. Replacement fields can be anything from the header "
@@ -353,8 +357,8 @@ def cleanup_interrupted(interrupted, configuration):
         ].items():
             add_channel_keywords(header, channel_name, channel_slice)
 
-            calibrated_fname = configuration["calibrated_fname"].format_map(
-                header
+            calibrated_fname = resolve_path(
+                fill_path_template(configuration["calibrated_fname"], header)
             )
             _logger.debug(
                 "Checking for and removing %s", repr(calibrated_fname)

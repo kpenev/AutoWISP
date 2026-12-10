@@ -1,5 +1,10 @@
 """Define base class for processing images or lightcurves."""
 
+# ProcessingManager alone is about as long as the limit, so keeping to it
+# would mean splitting the class between modules, which reads worse than one
+# long file.
+# pylint: disable=too-many-lines
+
 import logging
 import os
 from contextlib import contextmanager
@@ -12,8 +17,17 @@ from autowisp.multiprocessing_util import (
     setup_process,
     get_log_outerr_filenames,
 )
-from autowisp.database.interface import start_db_session, get_project_home
-from autowisp.exceptions import ConfigurationError, PipelineError
+from autowisp.database.interface import (
+    get_db_engine,
+    get_project_home,
+    start_db_session,
+)
+from autowisp.database.experiments import ExperimentRecords
+from autowisp.exceptions import (
+    ConfigurationError,
+    LogLookupError,
+    PipelineError,
+)
 from autowisp.evaluator import Evaluator
 from autowisp.fits_utilities import get_primary_header
 from autowisp.image_calibration.fits_util import (
@@ -25,6 +39,7 @@ from autowisp.data_reduction.data_reduction_file import DataReductionFile
 from autowisp.light_curves.light_curve_file import LightCurveFile
 from autowisp import processing_steps
 from autowisp.processing_steps.manual_util import raise_config_parse_errors
+from autowisp.project_paths import fill_path_template
 
 # False positive due to unusual importing
 # pylint: disable=no-name-in-module
@@ -374,13 +389,7 @@ class ProcessingManager:
         return self._get_best_master(candidates, image_eval)
 
     def _get_evaluated_entry(
-        self,
-        evaluate,
-        image_type_id,
-        calib_config,
-        db_session,
-        image_id=None,
-        channel=None,
+        self, evaluate, image, channel, calib_config, db_session
     ):
         """Return entry to add to self._evaluated_expressions."""
 
@@ -389,8 +398,8 @@ class ProcessingManager:
                 expr_id: evaluate(expression)
                 for expr_id, expression in self.condition_expressions.items()
             },
-            "calibrated": calib_config["calibrated_fname"].format_map(
-                evaluate.symtable
+            "calibrated": fill_path_template(
+                calib_config["calibrated_fname"], evaluate.symtable
             ),
             "masters": {},
         }
@@ -404,8 +413,8 @@ class ProcessingManager:
             "data-reduction-fname"
         ]["value"].items():
             if required_expressions <= evaluated_expressions["matched"]:
-                evaluated_expressions["dr"] = value.format_map(
-                    evaluate.symtable
+                evaluated_expressions["dr"] = fill_path_template(
+                    value, evaluate.symtable
                 )
                 break
         if "dr" not in evaluated_expressions:
@@ -418,12 +427,12 @@ class ProcessingManager:
         for master_type in db_session.scalars(
             select(MasterType)
             .join(InputMasterTypes)
-            .where(InputMasterTypes.image_type_id == image_type_id)
+            .where(InputMasterTypes.image_type_id == image.image_type_id)
             .distinct()
         ):
             if master_type.name not in ["epd_stat", "tfa_stat"]:
                 pinned = None
-                if image_id is not None and channel is not None:
+                if channel is not None:
                     pinned = db_session.scalar(
                         select(MasterFile.filename)
                         .join(
@@ -432,7 +441,7 @@ class ProcessingManager:
                             == ImageMasterSelection.master_file_id,
                         )
                         .where(
-                            ImageMasterSelection.image_id == image_id,
+                            ImageMasterSelection.image_id == image.id,
                             ImageMasterSelection.channel == channel,
                             ImageMasterSelection.master_type_id
                             == master_type.id,
@@ -628,12 +637,7 @@ class ProcessingManager:
             add_required_keywords(evaluate.symtable, calib_config, True)
 
             evaluated_expressions = self._get_evaluated_entry(
-                evaluate,
-                image.image_type_id,
-                calib_config,
-                db_session,
-                image_id=image.id,
-                channel=channel_name,
+                evaluate, image, channel_name, calib_config, db_session
             )
 
             if all_channel["matched"] is None:
@@ -730,6 +734,10 @@ class ProcessingManager:
         Returns:
             tuple:    ``(main_fnames, worker_fnames)`` as produced by
                 ``get_log_outerr_filenames``.
+
+        Raises:
+            LogLookupError:    If the run's main process does not have exactly
+                one log and one output file matching the configured names.
         """
 
         if db_session is None:
@@ -765,11 +773,20 @@ class ProcessingManager:
             **self._processing_config,
         )
         logging.info("Main fnames: %s", repr(main_fnames))
-        assert len(main_fnames[0]) == len(main_fnames[1]) == 1, (
-            f"{processing_progress.step.name} reported "
-            f"{len(main_fnames[0])} input and {len(main_fnames[1])} output "
-            "files where exactly one of each was expected!"
+        run_description = (
+            f"{processing_progress.step.name} of {image_type} frames by "
+            f"process {processing_progress.run.process_id}"
         )
+        if max(map(len, main_fnames)) > 1:
+            raise LogLookupError(
+                f"The logs of {run_description} cannot be told apart from "
+                "those of the same process for other image types or steps: "
+                f"{len(main_fnames[0])} logs and {len(main_fnames[1])} "
+                "outputs match. Adding {image_type} to both logging-fname "
+                "and std-out-err-fname fixes this for later runs."
+            )
+        if min(map(len, main_fnames)) == 0:
+            raise LogLookupError(f"No logs of {run_description} were found.")
 
         return (
             tuple(fname[0] for fname in main_fnames),
@@ -782,6 +799,20 @@ class ProcessingManager:
                 **self._processing_config,
             ),
         )
+
+    @staticmethod
+    def _refuse_if_locked():
+        """
+        Raise if the project has become locked since the run checked.
+
+        Called as each step starts, so that a run an experiment's creation
+        failed to see as active stops at the next step, rather than
+        processing the locked original to the end.
+        """
+
+        ExperimentRecords(
+            get_db_engine(), get_project_home()
+        ).refuse_if_locked()
 
     def _create_current_processing(self, step, target, db_session):
         """Add a new ProcessingProgress at start of given step."""
@@ -825,6 +856,36 @@ class ProcessingManager:
             )
             for channel in image.observing_session.camera.channels
         }
+
+    def _add_configuration(self, db_configuration):
+        """
+        Add configuration entries, and the expressions their conditions use.
+
+        Args:
+            db_configuration([Configuration]):    The entries to add, each a
+                parameter's value under one condition.
+
+        Returns:
+            None
+        """
+
+        for config_entry in db_configuration:
+            if config_entry.parameter.name not in self.configuration:
+                self.configuration[config_entry.parameter.name] = {
+                    "version": config_entry.version,
+                    "value": {},
+                }
+            self.configuration[config_entry.parameter.name]["value"][
+                frozenset(
+                    cond.expression_id for cond in config_entry.conditions
+                )
+            ] = config_entry.value
+
+            for cond in config_entry.conditions:
+                if cond.expression_id not in self.condition_expressions:
+                    self.condition_expressions[cond.expression_id] = (
+                        cond.expression.expression
+                    )
 
     def __init__(self, pipeline_run_id, version=None):
         """
@@ -889,24 +950,7 @@ class ProcessingManager:
                     # pylint: enable=no-member
                 ).scalar_one()
 
-            db_configuration = get_db_configuration(version, db_session)
-            for config_entry in db_configuration:
-                if config_entry.parameter.name not in self.configuration:
-                    self.configuration[config_entry.parameter.name] = {
-                        "version": config_entry.version,
-                        "value": {},
-                    }
-                self.configuration[config_entry.parameter.name]["value"][
-                    frozenset(
-                        cond.expression_id for cond in config_entry.conditions
-                    )
-                ] = config_entry.value
-
-                for cond in config_entry.conditions:
-                    if cond.expression_id not in self.condition_expressions:
-                        self.condition_expressions[cond.expression_id] = (
-                            cond.expression.expression
-                        )
+            self._add_configuration(get_db_configuration(version, db_session))
 
             self._processing_config = self.get_config(
                 self.get_matched_expressions(Evaluator()),
@@ -1158,8 +1202,8 @@ class ProcessingManager:
                     db_session=db_session,
                 )
 
-    def __call__(self, limit_to_steps=None):
-        """Perform all the processing for the given steps (all if None)."""
+    def __call__(self, enabled_processing=None):
+        """Perform the processing of the enabled steps and image types."""
 
         raise RuntimeError("Calling instance of ProcessingManager base class!")
 

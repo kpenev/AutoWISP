@@ -12,7 +12,7 @@ import sys
 
 import platformdirs
 
-from autowisp.database.interface import set_project_home
+from autowisp.database.interface import get_db_engine, set_project_home
 from autowisp.data_reduction.data_reduction_file import DataReductionFile
 from autowisp.catalog import WISPGaia
 from autowisp.error_context import ErrorContext, set_error_context
@@ -20,7 +20,6 @@ from autowisp.error_context import ErrorContext, set_error_context
 # Used by this module's ``__main__``; canonical home is
 # ``autowisp.miscellaneous``.
 from autowisp.miscellaneous import get_code_version_str
-
 
 default_config = {
     "task": "calculate",
@@ -58,17 +57,19 @@ def get_log_outerr_filenames(existing_pid=False, **config):
         def prepare(format_str):
             return format_str
 
+    def fill(format_str):
+        # Only opened, so filled with the home at once. Not from the process
+        # set-up, which computes these before it sets the project home.
+        return prepare(format_str).format_map(
+            dict(config, PROJHOME=config["project_home"])
+        )
+
     if config["std_out_err_fname"] is None:
         std_out_err_fname = None
     else:
-        std_out_err_fname = prepare(config["std_out_err_fname"]).format_map(
-            config
-        )
+        std_out_err_fname = fill(config["std_out_err_fname"])
 
-    result = (
-        prepare(config["logging_fname"]).format_map(config),
-        std_out_err_fname,
-    )
+    result = (fill(config["logging_fname"]), std_out_err_fname)
 
     if config.get("parent_pid"):
         result = tuple(
@@ -234,6 +235,12 @@ def setup_process_map(config):
 
     logging.info("Starting process with configuration: %s", repr(config))
 
+    inherited_engine = get_db_engine()
+    if config.get("parent_pid") and inherited_engine is not None:
+        # A forked worker shares its parent's pooled connections, sockets
+        # and all. Closing them would end the parent's sessions on a server,
+        # so the pool is only dropped, and the worker opens its own.
+        inherited_engine.dispose(close=False)
     set_project_home(config["project_home"])
     if "data_reduction_fname" in config:
         DataReductionFile.fname_template = config["data_reduction_fname"]

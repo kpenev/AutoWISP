@@ -6,6 +6,7 @@ subclass ``unittest.TestCase`` directly.
 
 import os
 import re
+import shutil
 import tempfile
 import threading
 import unittest
@@ -23,6 +24,13 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
 from autowisp.database.data_model.base import DataModelBase
+
+# pylint: disable=no-name-in-module
+from autowisp.database.data_model import Image, ImageType
+from autowisp.database.data_model.provenance import Camera
+
+# pylint: enable=no-name-in-module
+from autowisp.database.interface import enforce_sqlite_foreign_keys
 from autowisp.database.migrate import (
     BASELINE_REVISION,
     _alembic_config,
@@ -35,8 +43,10 @@ from autowisp.database.migrate import (
     get_schema_drift,
     migrate_project,
 )
+from autowisp.database.sessions import start_engine_session
 from autowisp.exceptions import DatabaseError
 from autowisp.tests import SERVER_URL_ENV, empty_server_database
+from autowisp.tests.database_fixtures import add_cameras, add_observing_session
 
 # Resources here are released via addCleanup rather than `with`, since they
 # are created in setUp and must outlive it.
@@ -94,7 +104,12 @@ class BackendMixin:
             empty_server_database(os.environ[SERVER_URL_ENV])
 
     def make_engine(self, name="project.db"):
-        """An engine for a clean project database on the current backend."""
+        """An engine for a clean project database on the current backend.
+
+        It checks foreign keys as a project's engine does, so a migration
+        tested through it shows that migrating switches them off where it
+        has to.
+        """
 
         if on_server():
             engine = create_engine(
@@ -106,13 +121,26 @@ class BackendMixin:
                 connect_args={"timeout": 30.0},
                 poolclass=NullPool,
             )
+        enforce_sqlite_foreign_keys(engine)
         self.addCleanup(engine.dispose)
         return engine
 
     def migrate(self, engine):
-        """Migrate, confirming the backup where the backend demands one."""
+        """
+        Migrate, confirming the backup where the backend demands one.
 
-        return migrate_project(engine, assume_backed_up=on_server())
+        The project home is the directory of an SQLite database, as for a
+        real project; a server database has none, so it gets an empty one.
+        """
+
+        if on_server():
+            project_home = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, project_home, True)
+        else:
+            project_home = os.path.dirname(engine.url.database)
+        return migrate_project(
+            engine, project_home, assume_backed_up=on_server()
+        )
 
     @staticmethod
     def create_legacy_schema(engine):
@@ -213,9 +241,11 @@ class TestAdditiveMigrations(BackendMixin, unittest.TestCase):
             apply_additive_migrations(conn)
 
     def _make_old_project(self):
-        """Simulate an existing project: a ``pipeline_run`` table from
-        before ``code_version`` and the ``error`` table existed, holding a
-        row."""
+        """Simulate an existing project, from before the ``error`` table.
+
+        Its ``pipeline_run`` table, from before ``code_version`` too, holds a
+        row.
+        """
 
         with self.engine.begin() as conn:
             conn.execute(
@@ -536,7 +566,8 @@ class TestMigrateProject(BackendMixin, unittest.TestCase):
         engine = self._legacy_engine()
 
         with self.assertRaises(DatabaseError) as caught:
-            migrate_project(engine)
+            # Refused before the project home is looked at.
+            migrate_project(engine, tempfile.gettempdir())
 
         self.assertIn("--assume-backed-up", str(caught.exception))
         self.assertIsNone(get_project_revision(engine))
@@ -560,6 +591,67 @@ class TestMigrateProject(BackendMixin, unittest.TestCase):
         self.assertTrue(
             self.has_index(engine, "image", "image_observing_session")
         )
+
+    def test_rows_breaking_a_foreign_key_stop_the_migration(self):
+        """A project holding them is refused, each broken key named.
+
+        Written without the check, as every SQLite project used to be: an
+        image of a session that does not exist and a camera of a type that
+        does not, beside an image whose keys hold. The broken image's type
+        exists too, so exactly two keys are broken.
+
+        Starting from today's schema, no revision rebuilds a table here.
+        That migrating switches the check off for the rebuilds is shown by
+        ``TestUpgradeFromRelease``, whose released schemas do need them.
+        """
+
+        if on_server():
+            self.skipTest("a server refuses such rows as they are written")
+
+        engine = self._legacy_engine()
+        unchecked = create_engine(engine.url, poolclass=NullPool)
+        self.addCleanup(unchecked.dispose)
+        # False positive: the declarative models are callable.
+        # pylint: disable=not-callable
+        with start_engine_session(unchecked) as db_session:
+            image_type = ImageType(name="object", description="objects")
+            db_session.add(image_type)
+            db_session.flush()
+            images = [
+                Image(
+                    raw_fname=f"/data/raw/frame{index}.fits",
+                    image_type_id=image_type.id,
+                    observing_session_id=session_id,
+                )
+                for index, session_id in enumerate(
+                    [
+                        add_observing_session(
+                            db_session, "night", add_cameras(db_session)[0]
+                        ),
+                        99,
+                    ]
+                )
+            ]
+            camera = Camera(camera_type_id=99, serial_number="stray", notes="")
+            db_session.add_all(images + [camera])
+            db_session.flush()
+            broken_image_id, broken_camera_id = images[1].id, camera.id
+        # pylint: enable=not-callable
+
+        with self.assertRaises(DatabaseError) as caught:
+            self.migrate(engine)
+
+        self.assertEqual(
+            sorted(str(caught.exception).split("\n    ")[1:]),
+            [
+                f"camera(camera_type_id) -> camera_type(id): 1 row(s), "
+                f"rowid {broken_camera_id}",
+                f"image(observing_session_id) -> observing_session(id): "
+                f"1 row(s), rowid {broken_image_id}",
+            ],
+        )
+        # Rolled back, baselining included.
+        self.assertIsNone(get_project_revision(engine))
 
 
 class TestCheckProjectSchema(BackendMixin, unittest.TestCase):
@@ -624,8 +716,7 @@ class TestCheckProjectSchema(BackendMixin, unittest.TestCase):
 
 @unittest.skipIf(on_server(), "exercises SQLite's own locking")
 class TestSqliteMigrationLock(unittest.TestCase):
-    """The SQLite half of the migration lock really does exclude a second
-    writer.
+    """The SQLite half of the migration lock excludes a second writer.
 
     Alembic does no locking of its own, so without this two migrators can
     both read the same revision and both try to apply it. On SQLite the

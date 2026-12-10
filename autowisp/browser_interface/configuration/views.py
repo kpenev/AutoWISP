@@ -8,6 +8,7 @@ from sqlalchemy import select, func, delete
 from django.contrib import messages
 from django.shortcuts import render, redirect, HttpResponse
 
+from autowisp.browser_interface.core.project_lock import get_lock_refusal
 from autowisp.browser_interface.diagnostics.expression_views import (
     get_expression_warnings,
 )
@@ -24,6 +25,7 @@ from autowisp.database.user_interface import (
 )
 from autowisp.database.interface import start_db_session
 from autowisp.diagnostics.expression_library import get_expressions
+from autowisp.exceptions import ConfigurationError
 from autowisp.diagnostics.expressions import check_rule
 
 # False positive
@@ -148,10 +150,19 @@ def save_config(request, version):
     Answered with no content rather than a redirect to the tree: the page
     reloads itself once the post is answered, and ``fetch`` would follow a
     redirect, rendering the tree and using up the warnings before the reload
-    could show them.
+    could show them. A configuration that cannot be saved, e.g. one with a
+    relative path, is answered with the reason as plain text, which the page
+    shows instead of reloading, so the edits are kept to be corrected. So is
+    one refused because the project is locked by its experiments.
     """
 
-    save_json_config(request.body, version)
+    refusal = get_lock_refusal()
+    if refusal is not None:
+        return HttpResponse(refusal, status=409, content_type="text/plain")
+    try:
+        save_json_config(request.body, version)
+    except ConfigurationError as error:
+        return HttpResponse(str(error), status=400, content_type="text/plain")
     with start_db_session() as db_session:
         library = get_expressions(db_session)
         rules = {
@@ -432,7 +443,7 @@ def edit_survey(
 
 
 def delete_from_survey(
-    request, component_type, component_id=None, component_type_id=None
+    _request, component_type, component_id=None, component_type_id=None
 ):
     """Deleta a component of the survey network."""
 
@@ -496,7 +507,7 @@ def update_survey_component(request, component_type, component_id):
 
 
 def change_access(  # pylint: disable=too-many-positional-arguments too-many-arguments line-too-long
-    request,
+    _request,
     new_access,
     selected_component,
     selected_id,

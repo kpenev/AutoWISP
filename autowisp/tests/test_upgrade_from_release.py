@@ -7,6 +7,7 @@ the repository's history and are skipped outside a checkout.
 
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,13 +23,14 @@ from sqlalchemy import MetaData, Table, select
 from autowisp.database.migrate import (
     BASELINE_REVISION,
     _alembic_config,
-    _locked_connection,
+    locked_connection,
     _apply_additive_migrations as apply_additive_migrations,
     get_head_revision,
     get_project_revision,
     get_schema_drift,
 )
 from autowisp.exceptions import DatabaseError
+from autowisp.project_paths import PROJHOME_MARKER
 from autowisp.tests.test_database_migration import (
     BackendMixin,
     expected_timestamp_triggers,
@@ -77,6 +79,16 @@ def _git(*args, binary=False):
     except (OSError, subprocess.CalledProcessError):
         return None
     return result.stdout if binary else result.stdout.strip()
+
+
+def _current_major_version():
+    """Return the major version the code under test declares."""
+
+    with open(
+        os.path.join(_repo_root(), "meson.build"), encoding="utf-8"
+    ) as meson_build:
+        version = re.search(r"version:\s*'([^']+)'", meson_build.read())
+    return int(version.group(1).split(".")[0])
 
 
 def get_project_contents(engine, own_values=()):
@@ -190,7 +202,7 @@ class TestUpgradeFromRelease(BackendMixin, unittest.TestCase):
     interpreter would have whichever came first shadow the other.
     """
 
-    release_baselines = ("1.8.1", "2.0.0")
+    release_baselines = ("1.8.1", "2.0.0", "2.3.0")
     """Released versions a project database may be upgraded from.
 
     Add each new release tag as it ships; every entry gets its own
@@ -208,6 +220,17 @@ class TestUpgradeFromRelease(BackendMixin, unittest.TestCase):
         # parseable only under the format they were named by.
         "master-photref-fname-format",
         "magfit-stat-fname-format",
+        # The default moved from MASTER/ to MASTERS/. The BUI's detrending
+        # diagnostics find the statistics files by expanding the stored
+        # name, so moving it would lose the ones already written.
+        "epd-statistics-fname",
+        "tfa-statistics-fname",
+        # A new project names its logs by image type too. The BUI finds a
+        # run's logs by expanding the stored name, so changing it would lose
+        # the ones already written, and they cannot be renamed: an
+        # ``.outerr`` file does not say which image type it was for.
+        "logging-fname",
+        "std-out-err-fname",
     )
     """Parameters whose default has changed since one of the releases.
 
@@ -385,7 +408,7 @@ class TestUpgradeFromRelease(BackendMixin, unittest.TestCase):
         """
 
         config = _alembic_config()
-        with _locked_connection(engine) as connection:
+        with locked_connection(engine) as connection:
             config.attributes["connection"] = connection
             if (
                 MigrationContext.configure(connection).get_current_revision()
@@ -584,7 +607,11 @@ class TestUpgradeFromRelease(BackendMixin, unittest.TestCase):
 
         * downgraded, they leave what the project held before them, even
           of an exclusion rule a user has since set under a condition, which
-          goes with the parameter it was a value of.
+          goes with the parameter it was a value of. Checked only for a
+          release that predates them, since one created with them applied
+          never held what downgrading leaves, and that shares the major
+          version of the code under test, since a new major version is where
+          a project may not be taken back.
         """
 
         new_project = get_project_contents(
@@ -603,9 +630,17 @@ class TestUpgradeFromRelease(BackendMixin, unittest.TestCase):
                 engine = self._initialize_project(
                     self._export_release(ref), f"from_{ref}"
                 )
-                stored_values = self._get_stored_values(engine)
+                # Kept as they mean, though 0018 spells the home in the log
+                # names as every other stored path does.
+                stored_values = [
+                    (name, value.replace("{project_home}", PROJHOME_MARKER))
+                    for name, value in self._get_stored_values(engine)
+                ]
                 self._run_alembic(
                     engine, alembic_command.upgrade, self.last_schema_revision
+                )
+                predates_data_revisions = (
+                    get_project_revision(engine) == self.last_schema_revision
                 )
                 before_data_revisions = get_project_contents(engine)
 
@@ -632,6 +667,17 @@ class TestUpgradeFromRelease(BackendMixin, unittest.TestCase):
                     reason="Repeating the revisions that change rows should "
                     "change nothing",
                 )
+                if not predates_data_revisions:
+                    # Created with them already applied, so it never held
+                    # what downgrading them leaves.
+                    continue
+                if (
+                    int(ref.split(".", maxsplit=1)[0])
+                    != _current_major_version()
+                ):
+                    # A new major version is where a project may not be
+                    # taken back.
+                    continue
 
                 self._add_user_rule(engine)
                 self._run_alembic(

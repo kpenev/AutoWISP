@@ -21,6 +21,10 @@ py_src = [
   '0015_engine_set_masters.py',
   '0016_diagnostic_definitions.py',
   '0017_master_mask_description.py',
+  '0018_projhome_paths.py',
+  '0019_restore_lc_fnum_fill.py',
+  '0020_pipeline_run_identity.py',
+  '0021_experiment.py',
 ]
 
 py.install_sources(

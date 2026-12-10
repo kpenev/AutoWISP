@@ -54,10 +54,11 @@ looking at, so editing one while filtered to ``tfa`` changes it for every
 other stage that uses it too.
 
 Running a stage yourself with ``wisp-calibrate`` and the like is the
-exception to all of this. Those commands read a configuration file and
-their own command line, not the database, which is what makes them useful
-for one-off runs but also means a value you set there affects nothing
-else.
+exception to all of this. Those commands are given the project's home
+directory, as their first argument, but take their settings from a
+configuration file and their own command line, not from the configuration
+the project stores. That is what makes them useful for one-off runs, but
+also means a value you set there affects nothing else.
 
 A value, and when it applies
 ============================
@@ -143,7 +144,61 @@ afterwards.
 The configuration files that the individual ``wisp-*`` commands take are
 different again: each is a flat list of settings for one run, which is
 all such a command needs, since it works on what you hand it rather than
-choosing per image.
+choosing per image. The project home is not among them -- it is the
+command's first argument.
+
+Wherever a setting names a file, the name must say where the file is. A
+file inside the project starts with ``{PROJHOME}``, which stands for the
+project home, e.g. ``{PROJHOME}/MASTERS/zero_R.fits``; this is what keeps a
+project usable when its directory is moved or copied. Any other file is
+given by its absolute path, and so must be the astrometry.net indices,
+the sub-pixel sensitivity map and the temporary storage directory
+(``anet-indices``, ``subpixmap``, ``tempstore-dir``), which belong
+outside any project. A relative name is refused, since it would mean
+whatever directory a process happened to run in.
+
+Moving or copying a project
+===========================
+
+Since every file inside a project is named from its home, the home can be
+moved or copied as a whole, and the copy is the same project, its
+experiments included. To use it, click **Add Existing Project** on the
+project list, choose the directory, and give the project a name (by
+default the directory's) and a description. The directory is refused if
+it holds no project, if its project is registered already under any path,
+or if a newer AutoWISP has migrated it; an older one is migrated when
+first selected.
+
+A project whose database is ``autowisp.db`` in its home is added at once:
+the database came with it. A project whose database is on a server is
+different. Its home holds only the database's address, in
+``autowisp_db.url``, so a copy still names the original's database.
+Adding it offers three choices:
+
+**Clone it into SQLite**, the default
+    The database is copied into ``autowisp.db`` in the home, which then no
+    longer names the server.
+
+**Clone it into the empty database at** a URL you give
+    The same, into another server database, which must hold nothing.
+
+**Use it as it is**
+    Only for a home that was moved, or whose original nothing uses any
+    more. Two projects on one database would each find the other's
+    processing in it, against files that are not in their home. The
+    confirmation says so, more strongly when a registered project uses
+    that database.
+
+A clone runs in the background, and is refused while processing is
+running in that database, since the copied home would then fall out of
+step with it. The project joins the list once the clone is done; until
+then the list shows it greyed, with how the clone is going. Its
+experiments come with it, and those the original had changed since they
+were copied are made stale, as the message saying it was added names. A
+clone that failed, was interrupted or never started stays in the list,
+with its log, until you **Dismiss** it. One interrupted while cloning into
+a server may have left tables there, which must be removed before cloning
+into that database again.
 
 Settings you will not find in your configuration
 ================================================

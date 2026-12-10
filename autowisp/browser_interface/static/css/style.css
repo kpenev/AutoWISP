@@ -97,3 +97,33 @@ html,body {
 .bui-message-dismiss:hover {
     background: rgba(0, 0, 0, 0.4);
 }
+
+/* A button in the header or footer bar, beside the bar's title: as wide as
+ * its label rather than sharing the bar with the title, as a .lcars-bar
+ * otherwise does. A link or a <button> alike. */
+.bar-button {
+    flex: 0 0 auto;
+    width: auto;
+    padding: 0 0.75rem;
+    border: none;
+    font-family: inherit;
+    font-size: 16px;
+    font-weight: bold;
+    white-space: nowrap;
+    color: #000;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+}
+
+/* A warning across the page, on the LCARS colour given with it: a plain
+ * full-width block growing to fit its text, as the error pages' callouts
+ * are (commit 542f50b5), not an lcars-element, whose fixed size clips it. */
+.bui-callout {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0.5rem 1rem;
+    margin-bottom: 1rem;
+    color: #000;
+    font-weight: bold;
+}

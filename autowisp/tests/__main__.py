@@ -58,6 +58,22 @@ from autowisp.tests.test_parse_config_overwrites import (
 from autowisp.tests.test_parameter_description_length import (
     TestParameterDescriptionLength,
 )
+from autowisp.tests.test_path_options import TestPathOptions
+from autowisp.tests.test_pipeline_runs import TestFindActiveRuns
+from autowisp.tests.test_copy_tree import TestCopyTree
+from autowisp.tests.test_existing_project import TestExistingProject
+from autowisp.tests.test_pending_projects import TestPendingProjects
+from autowisp.tests.test_experiment_create import TestCreate
+from autowisp.tests.test_experiment_delete import TestDelete
+from autowisp.tests.test_experiment_describe import TestDescribe
+from autowisp.tests.test_experiment_merge import TestMerge
+from autowisp.tests.test_experiment_refusals import TestRefusals
+from autowisp.tests.test_experiment_reset import TestReset
+from autowisp.tests.test_experiment_staleness import TestStaleness
+from autowisp.tests.test_experiments_cli import TestExperimentsCli
+from autowisp.tests.test_experiments_menu import TestExperimentsMenu
+from autowisp.tests.test_project_lock import TestProjectLock
+from autowisp.tests.test_project_copy import TestProjectCopy
 from autowisp.tests.test_timestamp_triggers import TestTriggerQuoting
 from autowisp.tests.test_suite_registration import TestSuiteRegistration
 from autowisp.tests.test_database_migration import (
@@ -71,9 +87,17 @@ from autowisp.tests.test_database_migration import (
     TestTimestampTriggers,
 )
 from autowisp.tests.test_upgrade_from_release import TestUpgradeFromRelease
+from autowisp.tests.test_projhome_migration import (
+    TestProjhomeFitsMigration,
+    TestProjhomeMasterPhotrefMigration,
+    TestProjhomeDRMigration,
+    TestProjhomeLCMigration,
+    TestProjhomeProjectMigration,
+)
 from autowisp.tests.test_project_creation_guard import TestNewProjectGuard
 from autowisp.tests.test_error_persistence import (
     TestPersistError,
+    TestSelectedErrors,
     TestRunPipelineHandler,
     TestCleanupErrors,
     TestParseDuration,
@@ -112,7 +136,12 @@ from autowisp.tests.test_crash_report import (
     TestCrashReportCli,
     TestCollectEnvironment,
 )
-from autowisp.tests.test_full_pipeline import TestFullPipeline
+from autowisp.tests.test_log_lookup import TestLogLookup
+from autowisp.tests.test_full_pipeline import (
+    TestFullPipeline,
+    TestRelocatedPipeline,
+    TestStepSelection,
+)
 from autowisp.tests.test_photref_binding import (
     TestSeparationBinding,
     TestConditionBinding,
@@ -253,15 +282,16 @@ from autowisp.tests.test_bui_models import (
 
 
 class _IntegrationLastLoader(unittest.TestLoader):
-    """Run ``TestFullPipeline`` after every other test class.
+    """Run the end-to-end pipeline tests after every other test class.
 
     ``unittest`` discovers classes via ``dir(module)`` which is
-    alphabetical, so without this hook the long end-to-end test runs
-    between ``TestFitStarShape`` and ``TestMeasureAperturePhotometry``
-    -- an integration failure can then eclipse later per-step failures
-    under ``failfast=True``. Sorting the resulting top-level suite so
-    that the ``TestFullPipeline``-bearing entry is last keeps per-step
-    failures visible first.
+    alphabetical, so without this hook the long end-to-end tests run
+    between per-step ones (``TestFullPipeline`` between
+    ``TestFitStarShape`` and ``TestMeasureAperturePhotometry``) -- an
+    integration failure can then eclipse later per-step failures under
+    ``failfast=True``. Sorting the resulting top-level suite so that the
+    entries bearing ``TestFullPipeline`` and ``TestRelocatedPipeline``
+    are last keeps per-step failures visible first.
     """
 
     def loadTestsFromModule(self, *args, **kwargs):
@@ -269,7 +299,9 @@ class _IntegrationLastLoader(unittest.TestLoader):
 
         def is_full_pipeline(case_suite):
             return any(
-                type(test).__name__ == "TestFullPipeline" for test in case_suite
+                type(test).__name__
+                in ("TestFullPipeline", "TestRelocatedPipeline")
+                for test in case_suite
             )
 
         return unittest.TestSuite(sorted(suite, key=is_full_pipeline))

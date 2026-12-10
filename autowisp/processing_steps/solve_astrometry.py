@@ -3,6 +3,7 @@
 # pylint: disable=too-many-lines
 
 """Fit for a transformation between sky and image coordinates."""
+
 import logging
 from contextlib import ExitStack
 from multiprocessing import Queue, Process, Lock
@@ -83,6 +84,7 @@ def add_anet_cmdline_args(parser):
     parser.add_argument(
         "--anet-indices",
         nargs=2,
+        path="external",
         env_var="AUTOWISP_ANET_INDICES",
         default=(
             (

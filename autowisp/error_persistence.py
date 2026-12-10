@@ -38,6 +38,7 @@ from autowisp.exceptions import (
     collect_environment,
     sanitize_for_json,
 )
+from autowisp.project_paths import to_stored_path
 
 git_id = "$Id$"
 
@@ -65,10 +66,10 @@ def _resolve_artifact_fks(related_files, db_session):
             related file maps to such a row.
     """
 
-    # as_posix() so matching against the DB's forward-slash paths works on
-    # Windows too (str() would emit backslashes). RelatedFile coerces path to
-    # a Path in its constructor, so this is safe.
-    paths = [related.path.as_posix() for related in related_files]
+    # Paths are stored in the form to_stored_path gives them, while a related
+    # file usually names the file that was opened, so it is converted the
+    # same way.
+    paths = [to_stored_path(related.path) for related in related_files]
     if not paths:
         return None, None
     # pylint: disable=no-member
@@ -267,6 +268,58 @@ def delete_error(error_id, db_session=None):
         _safe_unlink(os.path.join(get_project_home(), row.sidecar_path))
     db_session.delete(row)
     return True
+
+
+def resolve_errors(error_ids, db_session=None):
+    """
+    Mark resolved those of the given errors still open.
+
+    Args:
+        error_ids:    The ids of the errors, e.g. those selected in a list.
+            An id with no error is ignored.
+
+        db_session:    Optional active session; one is opened if omitted.
+
+    Returns:
+        int:    How many errors were resolved; those resolved already are
+        left as they were, and not counted.
+    """
+
+    if db_session is None:
+        with start_db_session() as own_session:
+            return resolve_errors(error_ids, own_session)
+
+    rows = db_session.scalars(
+        select(Error).where(
+            Error.id.in_(error_ids),  # pylint: disable=no-member
+            Error.resolved.is_(None),  # pylint: disable=no-member
+        )
+    ).all()
+    resolved = datetime.now(timezone.utc)
+    for row in rows:
+        row.resolved = resolved
+    return len(rows)
+
+
+def delete_errors(error_ids, db_session=None):
+    """
+    Delete the given errors, as :func:`delete_error` deletes one.
+
+    Args:
+        error_ids:    The ids of the errors, e.g. those selected in a list.
+            An id with no error is ignored.
+
+        db_session:    Optional active session; one is opened if omitted.
+
+    Returns:
+        int:    How many errors were deleted.
+    """
+
+    if db_session is None:
+        with start_db_session() as own_session:
+            return delete_errors(error_ids, own_session)
+
+    return sum(delete_error(error_id, db_session) for error_id in error_ids)
 
 
 def delete_all_error_sidecars(db_session=None):
