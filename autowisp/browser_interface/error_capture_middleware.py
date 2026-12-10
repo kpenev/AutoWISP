@@ -24,7 +24,6 @@ from django.contrib import messages
 from django.core.exceptions import PermissionDenied
 from django.http import Http404, HttpResponseRedirect, JsonResponse
 from django.shortcuts import render
-
 from django.urls import reverse
 
 from autowisp.exceptions import AutoWISPError, ViewError
@@ -183,6 +182,9 @@ class ErrorCaptureMiddleware:
                             else None
                         ),
                     },
+                    status=500,
+                )
+
             if _is_frame_request(request):
                 # Shown where it happened, not redirected: see
                 # _is_frame_request. Not queued as a message as well, which
