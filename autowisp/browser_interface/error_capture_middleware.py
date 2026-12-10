@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied
-from django.http import Http404, HttpResponseRedirect
+from django.http import Http404, HttpResponseRedirect, JsonResponse
 from django.shortcuts import render
 from django.urls import reverse
 
@@ -142,6 +142,7 @@ class ErrorCaptureMiddleware:
             exception(BaseException):    The exception the view raised.
 
         Returns:
+            JsonResponse for requests explicitly accepting JSON, otherwise
             HttpResponseRedirect to stay in the BUI; for a request loading a
             frame, the error shown in the frame instead (see
             :func:`_is_frame_request`); or ``None`` to defer to Django (for
@@ -164,6 +165,25 @@ class ErrorCaptureMiddleware:
                 error.crashed = datetime.now(timezone.utc)
 
             error_id = persist_error(error)
+
+            # Overlay requests consume JSON; an HTML redirect hides the real
+            # error behind a JSON parsing failure in the tuning page.
+            if (
+                getattr(request, "headers", {}).get("Accept")
+                == "application/json"
+            ):
+                return JsonResponse(
+                    {
+                        "message": error.user_message,
+                        "error_id": error_id,
+                        "details_url": (
+                            reverse("processing:error_detail", args=[error_id])
+                            if error_id is not None
+                            else None
+                        ),
+                    },
+                    status=500,
+                )
 
             if _is_frame_request(request):
                 # Shown where it happened, not redirected: see
